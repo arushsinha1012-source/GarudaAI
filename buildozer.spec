@@ -5,7 +5,7 @@ package.domain = org.garuda.offline
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,txt
 version = 1.0
-requirements = python3==3.10.12,kivy==2.3.0,pyjnius
+requirements = python3,kivy==2.3.0,pyjnius
 orientation = portrait
 fullscreen = 0
 
@@ -15,6 +15,7 @@ android.minapi = 24
 android.ndk = 25b
 android.accept_sdk_license = True
 android.archs = arm64-v8a
+p4a.branch = develop
 
 [buildozer]
 log_level = 2
