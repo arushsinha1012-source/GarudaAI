@@ -8,31 +8,450 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: ubuntu:22.04
 
     steps:
-      - name: Install System Dependencies
+      - name: Generate Garuda Native Android Project
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl git python3 python3-pip python3-venv build-essential ffmpeg libsdl2-dev libsdl2-image-dev libsdl2-mixer-dev libsdl2-ttf-dev libportmidi-dev libswscale-dev libavformat-dev libavcodec-dev zlib1g-dev libgstreamer1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good zip unzip openjdk-11-jdk autoconf automake autotools-dev libtool libltdl-dev texinfo pkg-config libncurses5-dev libncursesw5-dev libtinfo6 cmake libffi-dev libssl-dev
+          mkdir -p app/src/main/java/org/garuda/offline
 
-      - name: Checkout GarudaAI Code
-        uses: actions/checkout@v4
+          cat << 'EOF' > gradle.properties
+          android.useAndroidX=true
+          android.enableJetifier=true
+          org.gradle.jvmargs=-Xmx2048m
+          EOF
 
-      - name: Install Buildozer & Cython
-        run: |
-          pip3 install --upgrade pip setuptools==69.5.1 wheel
-          pip3 install buildozer==1.5.0 cython==0.29.33
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Garuda"
+          include ':app'
+          EOF
 
-      - name: Set Matched Recipe Versions & Build APK
-        run: |
-          export JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64
-          export PATH=$JAVA_HOME/bin:$PATH
-          sed -i 's/requirements = .*/requirements = python3,kivy==2.2.1,pyjnius==1.5.0/' buildozer.spec
-          yes | buildozer -v android debug
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'org.garuda.offline'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "org.garuda.offline"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.12.0'
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+              implementation 'com.google.android.material:material:1.11.0'
+              implementation 'com.google.android.gms:play-services-nearby:19.2.0'
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://android.com">
+
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.BLUETOOTH" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+              <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="Garuda"
+                  android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/org/garuda/offline/MainActivity.kt
+          package org.garuda.offline
+
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.ContactsContract
+          import android.text.InputType
+          import android.view.Gravity
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import com.google.android.gms.nearby.Nearby
+          import com.google.android.gms.nearby.connection.*
+          import kotlin.math.exp
+          import kotlin.random.Random
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var logText: TextView
+              private lateinit var scrollView: ScrollView
+              private lateinit var inputBox: EditText
+
+              private val serviceId = "org.garuda.offline.MESH"
+              private val discoveredPeers = mutableMapOf<String, String>()
+              private val connectedEndpoints = mutableSetOf<String>()
+
+              private val wordToIdx = mutableMapOf("<PAD>" to 0, "<UNK>" to 1)
+              private var vocabSize = 2
+              private fun cleanWords(text: String): List<String> =
+                  text.lowercase().replace(Regex("[^a-z0-9\\s]"), "").trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+
+              private fun fitTokenizer(sentences: List<String>) {
+                  for (s in sentences) {
+                      for (w in cleanWords(s)) {
+                          if (!wordToIdx.containsKey(w)) {
+                              wordToIdx[w] = vocabSize++
+                          }
+                      }
+                  }
+              }
+
+              private fun encode(text: String): DoubleArray {
+                  val vec = DoubleArray(vocabSize)
+                  for (w in cleanWords(text)) {
+                      val idx = wordToIdx[w] ?: 1
+                      vec[idx] = 1.0
+                  }
+                  return vec
+              }
+
+              private val trainingData = listOf(
+                  "call rahul" to 0, "call mom" to 0, "please call dad" to 0,
+                  "connect me to amit" to 0, "dial priya" to 0, "ring rohan" to 0,
+                  "call unknownperson" to 0, "phone friend" to 0,
+                  "call help" to 1, "emergency sos" to 1, "help me please" to 1,
+                  "i am trapped" to 1, "disaster rescue" to 1, "save me emergency" to 1,
+                  "who is nearby" to 2, "scan for garuda users" to 2, "find people around me" to 2
+              )
+
+              private lateinit var weights: Array<DoubleArray>
+              private val biases = DoubleArray(3)
+
+              private fun trainBrain() {
+                  fitTokenizer(trainingData.map { it.first })
+                  val rng = Random(42)
+                  weights = Array(3) { DoubleArray(vocabSize) { rng.nextDouble(-0.5, 0.5) } }
+                  val lr = 0.15
+                  repeat(150) {
+                      for ((sentence, targetClass) in trainingData) {
+                          val x = encode(sentence)
+                          val probs = predictProbs(x)
+                          for (c in 0 until 3) {
+                              val target = if (c == targetClass) 1.0 else 0.0
+                              val error = probs[c] - target
+                              biases[c] -= lr * error
+                              for (i in 0 until vocabSize) {
+                                  weights[c][i] -= lr * error * x[i]
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private fun predictProbs(x: DoubleArray): DoubleArray {
+                  val logits = DoubleArray(3) { c ->
+                      var sum = biases[c]
+                      for (i in 0 until vocabSize) sum += weights[c][i] * x[i]
+                      sum
+                  }
+                  val maxVal = logits.maxOrNull() ?: 0.0
+                  val exps = DoubleArray(3) { exp(logits[it] - maxVal) }
+                  val sumExps = exps.sum()
+                  return DoubleArray(3) { exps[it] / sumExps }
+              }
+
+              private fun extractName(sentence: String): String {
+                  val stop = setOf("garuda", "call", "please", "connect", "me", "to", "dial", "ring", "phone", "make", "a", "now")
+                  val parts = cleanWords(sentence).filter { it !in stop }.map { it.replaceFirstChar { c -> c.uppercase() } }
+                  return if (parts.isEmpty()) "Unknown" else parts.joinToString(" ")
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  trainBrain()
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#121212"))
+                      setPadding(32, 32, 32, 32)
+                  }
+
+                  val header = TextView(this).apply {
+                      text = "GARUDA OFFLINE AI MEDIATOR\nZero-Internet Contact & Disaster Mesh"
+                      setTextColor(Color.WHITE)
+                      textSize = 18f
+                      gravity = Gravity.CENTER
+                      setPadding(0, 0, 0, 24)
+                  }
+                  root.addView(header)
+
+                  scrollView = ScrollView(this).apply {
+                      layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+                  }
+                  logText = TextView(this).apply {
+                      text = "Garuda AI Brain Trained & Ready (100% Offline).\nType 'Call Rahul', 'Call Help', or 'Who is nearby'.\n\n"
+                      setTextColor(Color.parseColor("#E0E0E0"))
+                      textSize = 15f
+                  }
+                  scrollView.addView(logText)
+                  root.addView(scrollView)
+
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, 16, 0, 16)
+                  }
+                  inputBox = EditText(this).apply {
+                      hint = "Enter command (e.g., Call Rahul)..."
+                      setHintTextColor(Color.GRAY)
+                      setTextColor(Color.WHITE)
+                      inputType = InputType.TYPE_CLASS_TEXT
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+                  val execBtn = Button(this).apply {
+                      text = "SEND"
+                      setBackgroundColor(Color.parseColor("#1E88E5"))
+                      setTextColor(Color.WHITE)
+                      setOnClickListener {
+                          val cmd = inputBox.text.toString().trim()
+                          if (cmd.isNotEmpty()) {
+                              inputBox.setText("")
+                              handleCommand(cmd)
+                          }
+                      }
+                  }
+                  row.addView(inputBox)
+                  row.addView(execBtn)
+                  root.addView(row)
+
+                  val sosBtn = Button(this).apply {
+                      text = "EMERGENCY SOS BROADCAST (NEARBY STRANGERS)"
+                      setBackgroundColor(Color.parseColor("#D32F2F"))
+                      setTextColor(Color.WHITE)
+                      setOnClickListener { handleCommand("Call Help") }
+                  }
+                  root.addView(sosBtn)
+
+                  setContentView(root)
+                  requestAllPermissions()
+                  startNearbyMesh()
+              }
+              private fun appendLog(msg: String) {
+                  runOnUiThread {
+                      logText.append("$msg\n\n")
+                      scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
+                  }
+              }
+
+              private fun requestAllPermissions() {
+                  val perms = mutableListOf(
+                      Manifest.permission.READ_CONTACTS,
+                      Manifest.permission.CALL_PHONE,
+                      Manifest.permission.RECORD_AUDIO,
+                      Manifest.permission.ACCESS_FINE_LOCATION
+                  )
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      perms.addAll(listOf(
+                          Manifest.permission.BLUETOOTH_SCAN,
+                          Manifest.permission.BLUETOOTH_CONNECT,
+                          Manifest.permission.BLUETOOTH_ADVERTISE
+                      ))
+                  }
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                  }
+                  val missing = perms.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+                  if (missing.isNotEmpty()) {
+                      ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
+                  }
+              }
+
+              private fun startNearbyMesh() {
+                  val client = Nearby.getConnectionsClient(this)
+                  val options = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+                  val discOptions = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+
+                  client.startAdvertising(Build.MODEL, serviceId, connectionLifecycleCallback, options)
+                  client.startDiscovery(serviceId, endpointDiscoveryCallback, discOptions)
+              }
+
+              private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback() {
+                  override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
+                      discoveredPeers[endpointId] = info.endpointName
+                      appendLog("Garuda Mesh: Detected nearby Garuda device (${info.endpointName}) automatically!")
+                      Nearby.getConnectionsClient(this@MainActivity)
+                          .requestConnection(Build.MODEL, endpointId, connectionLifecycleCallback)
+                  }
+                  override fun onEndpointLost(endpointId: String) {
+                      discoveredPeers.remove(endpointId)
+                  }
+              }
+
+              private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
+                  override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
+                      Nearby.getConnectionsClient(this@MainActivity).acceptConnection(endpointId, payloadCallback)
+                  }
+                  override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
+                      if (result.status.isSuccess) {
+                          connectedEndpoints.add(endpointId)
+                          appendLog("Garuda Mesh: Password-free offline link established with device $endpointId!")
+                      }
+                  }
+                  override fun onDisconnected(endpointId: String) {
+                      connectedEndpoints.remove(endpointId)
+                  }
+              }
+
+              private val payloadCallback = object : PayloadCallback() {
+                  override fun onPayloadReceived(endpointId: String, payload: Payload) {
+                      payload.asBytes()?.let {
+                          appendLog("INCOMING GARUDA MESSAGE: ${String(it)}")
+                      }
+                  }
+                  override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {}
+              }
+
+              private fun getSavedContacts(): Map<String, String> {
+                  val map = mutableMapOf<String, String>()
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                      return map
+                  }
+                  contentResolver.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI, null, null, null, null)?.use { cursor ->
+                      val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                      val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                      while (cursor.moveToNext()) {
+                          if (nameIdx >= 0 && numIdx >= 0) {
+                              val name = cursor.getString(nameIdx)?.lowercase()?.trim()
+                              val num = cursor.getString(numIdx)?.replace(Regex("\\D"), "")?.takeLast(10)
+                              if (!name.isNullOrEmpty() && !num.isNullOrEmpty()) map[name] = num
+                          }
+                      }
+                  }
+                  return map
+              }
+
+              private fun handleCommand(text: String) {
+                  appendLog("You: $text")
+                  val probs = predictProbs(encode(text))
+                  val intent = probs.indices.maxByOrNull { probs[it] } ?: 0
+                  if (probs[intent] < 0.45) {
+                      appendLog("Garuda AI: Say 'Call [Name]', 'Call Help', or 'Who is nearby'.")
+                      return
+                  }
+                  when (intent) {
+                      0 -> {
+                          val name = extractName(text)
+                          val contacts = getSavedContacts()
+                          val num = contacts[name.lowercase()]
+                          if (num == null) {
+                              appendLog("Garuda AI: '$name' not found in your saved contacts.")
+                          } else if (connectedEndpoints.isNotEmpty()) {
+                              appendLog("Garuda Mediator: Routing offline call/signal to $name ($num) across active Garuda mesh...")
+                              Nearby.getConnectionsClient(this).sendPayload(
+                                  connectedEndpoints.toList(),
+                                  Payload.fromBytes("CALL_REQUEST:$name:$num".toByteArray())
+                              )
+                          } else {
+                              appendLog("Garuda AI: Found $name ($num) in contacts, but no other Garuda phones are within offline range right now.")
+                          }
+                      }
+                      1 -> {
+                          appendLog("GARUDA SOS ACTIVE: Broadcasting emergency alert to ALL nearby Garuda phones (including strangers)...")
+                          if (connectedEndpoints.isNotEmpty()) {
+                              Nearby.getConnectionsClient(this).sendPayload(
+                                  connectedEndpoints.toList(),
+                                  Payload.fromBytes("EMERGENCY_SOS_NEED_HELP".toByteArray())
+                              )
+                          } else {
+                              appendLog("GARUDA SOS: Scanning continuously for nearby Garuda devices...")
+                          }
+                      }
+                      2 -> {
+                          if (discoveredPeers.isEmpty()) {
+                              appendLog("Garuda Scanner: No other Garuda devices detected nearby yet.")
+                          } else {
+                              appendLog("Garuda Scanner: Nearby Garuda devices -> ${discoveredPeers.values.joinToString(", ")}")
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Build Garuda APK
+        run: gradle assembleDebug
 
       - name: Upload Garuda APK
         uses: actions/upload-artifact@v4
         with:
           name: Garuda-Offline-AI-APK
-          path: bin/*.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
