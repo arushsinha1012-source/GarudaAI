@@ -81,34 +81,29 @@ jobs:
           dependencies {
               implementation 'androidx.core:core-ktx:1.12.0'
               implementation 'androidx.appcompat:appcompat:1.6.1'
-              implementation 'com.google.android.material:material:1.11.0'
-              implementation 'com.google.android.gms:play-services-nearby:19.2.0'
           }
           EOF
 
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://android.com"
-              xmlns:tools="http://android.com">
+          <manifest xmlns:android="http://android.com">
 
               <uses-permission android:name="android.permission.READ_CONTACTS" />
               <uses-permission android:name="android.permission.CALL_PHONE" />
-              <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
               <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" tools:node="replace" />
-              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" tools:node="replace" />
-              <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" tools:node="replace" />
-              <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" tools:node="replace" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+              <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
+              <uses-permission android:name="android.permission.INTERNET" />
 
               <application
                   android:allowBackup="true"
-                  android:label="Garuda"
-                  android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar"
-                  tools:replace="android:label,android:theme">
+                  android:label="Garuda">
                   <activity
                       android:name=".MainActivity"
-                      android:exported="true">
+                      android:exported="true"
+                      android:theme="@style/Theme.AppCompat.NoActionBar">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -122,8 +117,15 @@ jobs:
           package org.garuda.offline
 
           import android.Manifest
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
           import android.content.pm.PackageManager
           import android.graphics.Color
+          import android.net.wifi.p2p.WifiP2pConfig
+          import android.net.wifi.p2p.WifiP2pDevice
+          import android.net.wifi.p2p.WifiP2pManager
           import android.os.Build
           import android.os.Bundle
           import android.provider.ContactsContract
@@ -133,8 +135,10 @@ jobs:
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.app.ActivityCompat
           import androidx.core.content.ContextCompat
-          import com.google.android.gms.nearby.Nearby
-          import com.google.android.gms.nearby.connection.*
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetAddress
+          import kotlin.concurrent.thread
           import kotlin.math.exp
           import kotlin.random.Random
 
@@ -144,9 +148,10 @@ jobs:
               private lateinit var scrollView: ScrollView
               private lateinit var inputBox: EditText
 
-              private val serviceId = "org.garuda.offline.MESH"
-              private val discoveredPeers = mutableMapOf<String, String>()
-              private val connectedEndpoints = mutableSetOf<String>()
+              private var wifiP2pManager: WifiP2pManager? = null
+              private var wifiP2pChannel: WifiP2pManager.Channel? = null
+              private val discoveredPeers = mutableListOf<WifiP2pDevice>()
+              private val udpPort = 8988
 
               private val wordToIdx = mutableMapOf("<PAD>" to 0, "<UNK>" to 1)
               private var vocabSize = 2
@@ -290,7 +295,7 @@ jobs:
 
                   setContentView(root)
                   requestAllPermissions()
-                  startNearbyMesh()
+                  startOfflineMesh()
               }
               private fun appendLog(msg: String) {
                   runOnUiThread {
@@ -303,16 +308,8 @@ jobs:
                   val perms = mutableListOf(
                       Manifest.permission.READ_CONTACTS,
                       Manifest.permission.CALL_PHONE,
-                      Manifest.permission.RECORD_AUDIO,
                       Manifest.permission.ACCESS_FINE_LOCATION
                   )
-                  if (Build.VERSION.SDK_INT >= 31) {
-                      perms.addAll(listOf(
-                          Manifest.permission.BLUETOOTH_SCAN,
-                          Manifest.permission.BLUETOOTH_CONNECT,
-                          Manifest.permission.BLUETOOTH_ADVERTISE
-                      ))
-                  }
                   if (Build.VERSION.SDK_INT >= 33) {
                       perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
                   }
@@ -322,49 +319,66 @@ jobs:
                   }
               }
 
-              private fun startNearbyMesh() {
-                  val client = Nearby.getConnectionsClient(this)
-                  val options = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
-                  val discOptions = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+              private fun startOfflineMesh() {
+                  wifiP2pManager = getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+                  wifiP2pChannel = wifiP2pManager?.initialize(this, mainLooper, null)
 
-                  client.startAdvertising(Build.MODEL, serviceId, connectionLifecycleCallback, options)
-                  client.startDiscovery(serviceId, endpointDiscoveryCallback, discOptions)
-              }
+                  val filter = IntentFilter().apply {
+                      addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+                  }
+                  registerReceiver(object : BroadcastReceiver() {
+                      override fun onReceive(context: Context?, intent: Intent?) {
+                          if (intent?.action == WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION) {
+                              if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                                  wifiP2pManager?.requestPeers(wifiP2pChannel) { peers ->
+                                      discoveredPeers.clear()
+                                      discoveredPeers.addAll(peers.deviceList)
+                                      if (discoveredPeers.isNotEmpty()) {
+                                          appendLog("Garuda Mesh: Detected ${discoveredPeers.size} nearby device(s) automatically!")
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  }, filter)
 
-              private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback() {
-                  override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
-                      discoveredPeers[endpointId] = info.endpointName
-                      appendLog("Garuda Mesh: Detected nearby Garuda device (${info.endpointName}) automatically!")
-                      Nearby.getConnectionsClient(this@MainActivity)
-                          .requestConnection(Build.MODEL, endpointId, connectionLifecycleCallback)
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                      wifiP2pManager?.discoverPeers(wifiP2pChannel, null)
                   }
-                  override fun onEndpointLost(endpointId: String) {
-                      discoveredPeers.remove(endpointId)
-                  }
-              }
 
-              private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
-                  override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
-                      Nearby.getConnectionsClient(this@MainActivity).acceptConnection(endpointId, payloadCallback)
-                  }
-                  override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
-                      if (result.status.isSuccess) {
-                          connectedEndpoints.add(endpointId)
-                          appendLog("Garuda Mesh: Password-free offline link established with device $endpointId!")
+                  thread(isDaemon = true) {
+                      try {
+                          val socket = DatagramSocket(udpPort)
+                          val buf = ByteArray(1024)
+                          while (true) {
+                              val packet = DatagramPacket(buf, buf.size)
+                              socket.receive(packet)
+                              val msg = String(packet.data, 0, packet.length)
+                              appendLog("INCOMING GARUDA SIGNAL: $msg")
+                          }
+                      } catch (_: Exception) {
                       }
                   }
-                  override fun onDisconnected(endpointId: String) {
-                      connectedEndpoints.remove(endpointId)
-                  }
               }
 
-              private val payloadCallback = object : PayloadCallback() {
-                  override fun onPayloadReceived(endpointId: String, payload: Payload) {
-                      payload.asBytes()?.let {
-                          appendLog("INCOMING GARUDA MESSAGE: ${String(it)}")
+              private fun broadcastSignal(message: String) {
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                      wifiP2pManager?.discoverPeers(wifiP2pChannel, null)
+                      discoveredPeers.firstOrNull()?.let { device ->
+                          val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
+                          wifiP2pManager?.connect(wifiP2pChannel, config, null)
                       }
                   }
-                  override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {}
+                  thread(isDaemon = true) {
+                      try {
+                          val socket = DatagramSocket().apply { broadcast = true }
+                          val data = message.toByteArray()
+                          val packet = DatagramPacket(data, data.size, InetAddress.getByName("255.255.255.255"), udpPort)
+                          socket.send(packet)
+                          socket.close()
+                      } catch (_: Exception) {
+                      }
+                  }
               }
 
               private fun getSavedContacts(): Map<String, String> {
@@ -401,32 +415,21 @@ jobs:
                           val num = contacts[name.lowercase()]
                           if (num == null) {
                               appendLog("Garuda AI: '$name' not found in your saved contacts.")
-                          } else if (connectedEndpoints.isNotEmpty()) {
-                              appendLog("Garuda Mediator: Routing offline call/signal to $name ($num) across active Garuda mesh...")
-                              Nearby.getConnectionsClient(this).sendPayload(
-                                  connectedEndpoints.toList(),
-                                  Payload.fromBytes("CALL_REQUEST:$name:$num".toByteArray())
-                              )
                           } else {
-                              appendLog("Garuda AI: Found $name ($num) in contacts, but no other Garuda phones are within offline range right now.")
+                              appendLog("Garuda Mediator: Found $name ($num). Broadcasting password-free Wi-Fi Direct / Mesh link request...")
+                              broadcastSignal("CALL_REQUEST:$name:$num")
                           }
                       }
                       1 -> {
                           appendLog("GARUDA SOS ACTIVE: Broadcasting emergency alert to ALL nearby Garuda phones (including strangers)...")
-                          if (connectedEndpoints.isNotEmpty()) {
-                              Nearby.getConnectionsClient(this).sendPayload(
-                                  connectedEndpoints.toList(),
-                                  Payload.fromBytes("EMERGENCY_SOS_NEED_HELP".toByteArray())
-                              )
-                          } else {
-                              appendLog("GARUDA SOS: Scanning continuously for nearby Garuda devices...")
-                          }
+                          broadcastSignal("EMERGENCY_SOS_NEED_HELP")
                       }
                       2 -> {
                           if (discoveredPeers.isEmpty()) {
-                              appendLog("Garuda Scanner: No other Garuda devices detected nearby yet.")
+                              appendLog("Garuda Scanner: Scanning Wi-Fi Direct for nearby Garuda devices...")
+                              broadcastSignal("GARUDA_PING")
                           } else {
-                              appendLog("Garuda Scanner: Nearby Garuda devices -> ${discoveredPeers.values.joinToString(", ")}")
+                              appendLog("Garuda Scanner: Nearby devices -> ${discoveredPeers.joinToString(", ") { it.deviceName }}")
                           }
                       }
                   }
